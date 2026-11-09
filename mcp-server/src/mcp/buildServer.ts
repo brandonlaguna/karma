@@ -115,7 +115,7 @@ export function buildServer() {
     {
       title: "Buscar en la base de conocimiento",
       description:
-        "Busca por similitud semántica en los documentos reales cargados (políticas ITIM, políticas de gestión de alertamiento, procedimientos, nomenclatura de dispositivos, y lo que se vaya agregando en knowledge-base/). Úsala para cualquier pregunta sobre QUÉ DICE un documento/política/procedimiento -- incluye preguntas de responsabilidad/RACI documentada (ej. \"¿quién es responsable de la capa de infraestructura?\", \"¿qué dice la política de X?\") aunque la pregunta use la palabra 'responsable' o 'escalar'. Para eso NO uses 'get_escalation_matrix' -- esa es una tabla de contactos aparte (Postgres), no el contenido de las políticas.",
+        "Busca por similitud semántica en los documentos reales cargados (políticas ITIM, políticas de gestión de alertamiento, procedimientos, nomenclatura de dispositivos, mapas de conectividad por país con sus sedes, enlaces y proveedores, y todo lo que se suba desde la pantalla Conocimiento o se agregue en knowledge-base/). Úsala para cualquier pregunta sobre QUÉ DICE un documento/política/procedimiento -- incluye preguntas de responsabilidad/RACI documentada (ej. \"¿quién es responsable de la capa de infraestructura?\", \"¿qué dice la política de X?\") aunque la pregunta use la palabra 'responsable' o 'escalar'. Para eso NO uses 'get_escalation_matrix' -- esa es una tabla de contactos aparte (Postgres), no el contenido de las políticas.",
       inputSchema: {
         query: z.string().describe("Pregunta o tema a buscar en la base de conocimiento"),
         limit: z
@@ -147,7 +147,9 @@ export function buildServer() {
           const sourceLabel = r.payload?.heading
             ? `${r.payload?.source ?? "desconocida"} > ${r.payload.heading}`
             : (r.payload?.source ?? "desconocida");
-          return `[${i + 1}] (fuente: ${sourceLabel}, similitud: ${r.score.toFixed(3)})\n${r.payload?.text ?? ""}`;
+          // "context" lo escribe quien subió el documento desde la pantalla Conocimiento (qué es y para qué sirve).
+          const documentContext = r.payload?.context ? `\n(contexto del documento: ${r.payload.context})` : "";
+          return `[${i + 1}] (fuente: ${sourceLabel}, similitud: ${r.score.toFixed(3)})${documentContext}\n${r.payload?.text ?? ""}`;
         })
         .join("\n\n");
 

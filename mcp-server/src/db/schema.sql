@@ -192,3 +192,28 @@ CREATE TABLE IF NOT EXISTS escalation_audit_log (
 
 CREATE INDEX IF NOT EXISTS idx_escalation_audit_entity ON escalation_audit_log(entity, entity_id);
 CREATE INDEX IF NOT EXISTS idx_escalation_audit_occurred ON escalation_audit_log(occurred_at);
+
+-- ---------------------------------------------------------------------
+-- Ficha de cada documento de la base de conocimiento subido desde la
+-- pantalla "Conocimiento" de EPISTECH (los trozos y vectores viven en
+-- Qdrant; esta tabla guarda lo que Qdrant no sabe: qué es el documento,
+-- el contexto que le dio quien lo subió, quién y cuándo). `source` es el
+-- mismo valor que payload.source en Qdrant. Los documentos cargados con
+-- "pnpm run ingest" no tienen ficha (la pantalla los muestra como
+-- origen "carpeta").
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS knowledge_documents (
+  source TEXT PRIMARY KEY,
+  kind VARCHAR(20) NOT NULL,
+  size_bytes BIGINT,
+  chunks INTEGER NOT NULL DEFAULT 0,
+  context TEXT,
+  origin VARCHAR(20) NOT NULL DEFAULT 'upload',
+  strategy TEXT,
+  profile JSONB,
+  warnings JSONB,
+  uploaded_by_id VARCHAR(100),
+  uploaded_by_name VARCHAR(150),
+  uploaded_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

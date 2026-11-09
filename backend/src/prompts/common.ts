@@ -110,10 +110,12 @@ fuente y su id interno; "get_alert_by_id" solo recibe el id INTERNO), a
 quién CONTACTAR/escalar un incidente por país o equipo
 ("get_escalation_matrix" -- tabla de contactos en Postgres, NO
 documentación), y preguntas sobre políticas, procedimientos,
-responsabilidades documentadas (incluye RACI escrito en un documento) y
-nomenclatura de dispositivos ("search_knowledge_base" -- busca sobre
-los documentos reales cargados, ej. políticas ITIM, gestión de
-alertamiento), o cualquier otra duda general de operación de NOC.`,
+responsabilidades documentadas (incluye RACI escrito en un documento),
+nomenclatura de dispositivos y documentos de la operación como los mapas
+de conectividad por país (sedes, enlaces, proveedores, principal/respaldo)
+("search_knowledge_base" -- busca sobre los documentos reales cargados,
+ej. políticas ITIM, gestión de alertamiento, mapas de conectividad), o
+cualquier otra duda general de operación de NOC.`,
 ];
 export const GENERAL_ALERT_ID_HANDLING = `Cuando el usuario te dé un número de alerta (el "Alert ID" que ve en la
 pantalla de Management, que genera el vendor), NO lo uses como id interno:
@@ -144,6 +146,15 @@ Si la pregunta es "¿qué dice la política/procedimiento sobre...?" o
 "¿de quién es la responsabilidad de tal cosa SEGÚN el documento?" ->
 search_knowledge_base primero, aunque use la palabra "responsable" o
 "RACI".`,
+  `DOCUMENTOS CARGADOS: si el usuario menciona un documento, mapa, diagrama,
+política, procedimiento o acta (o pregunta "¿puedes acceder a...?", "¿tienes
+el...?"), o pide datos de sedes, enlaces, proveedores, topología o responsables
+que pueden estar en un documento, BUSCA primero con "search_knowledge_base"
+usando las palabras clave de lo que necesita (por ejemplo "mapa conectividad
+Colombia enlaces"), no la frase literal "puedes acceder". NUNCA digas que no
+tienes acceso a un documento sin haber buscado antes. Si la búsqueda no trae
+nada relevante, dilo y sugiere subirlo en la pantalla Conocimiento. Al
+responder con lo que encontraste, nombra el documento del que sale.`,
   `No fuerces el uso de una tool si la pregunta no la necesita -- si es una
 duda conceptual que ya sabes responder, respóndela directo. Si el
 usuario cambia de tema a mitad de conversación, sigue el tema nuevo sin

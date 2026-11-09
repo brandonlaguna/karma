@@ -1,10 +1,13 @@
 import { QdrantClient } from "@qdrant/js-client-rest";
 import { EMBEDDING_VECTOR_SIZE } from "./embeddings.js";
 
-const QDRANT_URL = process.env.QDRANT_URL || "http://qdrant:6333";
+export const QDRANT_URL = process.env.QDRANT_URL || "http://qdrant:6333";
 export const COLLECTION_NAME = process.env.QDRANT_COLLECTION || "noc_knowledge_base";
+// Clave de API de Qdrant (QDRANT__SERVICE__API_KEY en su contenedor). Sin ella Qdrant acepta a cualquiera que llegue a su puerto;
+// con ella, ai-lab la manda en cada llamada. Opcional: vacía = como siempre.
+export const QDRANT_API_KEY = process.env.QDRANT_API_KEY || undefined;
 
-const client = new QdrantClient({ url: QDRANT_URL });
+export const client = new QdrantClient({ url: QDRANT_URL, ...(QDRANT_API_KEY ? { apiKey: QDRANT_API_KEY } : {}) });
 
 let collectionReady = false;
 
@@ -56,6 +59,23 @@ export async function deleteBySource(source) {
   return client.delete(COLLECTION_NAME, {
     wait: true,
     filter: { must: [{ key: "source", match: { value: source } }] },
+  });
+}
+
+/**
+ * Reemplaza TODOS los trozos de un documento por unos nuevos sin dejar un hueco: primero sube los nuevos (todos con el mismo
+ * `batchId` en su payload) y solo después borra los anteriores del mismo `source` (los que no traen ese batchId). Si la subida
+ * falla a medias, el documento anterior sigue intacto (lo que quede de la subida nueva se limpia con el siguiente reemplazo).
+ * `deleteBySource` + `upsertChunks` en ese orden dejaría el documento vacío si algo fallara entre los dos pasos.
+ */
+export async function replaceSource(source, points, batchId, { batchSize = 100 } = {}) {
+  await ensureCollection();
+  for (let i = 0; i < points.length; i += batchSize) {
+    await client.upsert(COLLECTION_NAME, { wait: true, points: points.slice(i, i + batchSize) });
+  }
+  await client.delete(COLLECTION_NAME, {
+    wait: true,
+    filter: { must: [{ key: "source", match: { value: source } }], must_not: [{ key: "batchId", match: { value: batchId } }] },
   });
 }
 

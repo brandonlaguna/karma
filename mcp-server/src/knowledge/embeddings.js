@@ -22,6 +22,7 @@ const EMBEDDING_MODEL =
 // (los text-embedding-3-* permiten acortar el vector); si no, usan su tamaño nativo.
 const CUSTOM_DIMENSIONS = Number(process.env.EMBEDDING_DIMENSIONS) || null;
 
+export { EMBEDDING_PROVIDER, EMBEDDING_MODEL };
 export const EMBEDDING_VECTOR_SIZE = CUSTOM_DIMENSIONS || (EMBEDDING_PROVIDER === "openai" ? 1536 : 768);
 
 async function embedWithOllama(text) {
