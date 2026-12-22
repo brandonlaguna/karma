@@ -164,3 +164,304 @@ export async function getZabbixNoisiestHosts({ days, limit, equipo }) {
   const json = await getFromEpistech(`/api/insights/zabbix/noisiest${query}`, { timeoutMs: 90000 });
   return json?.response ?? json;
 }
+
+// ---- Disponibilidad mensual de OpManager (/api/opmanager/availability/*) -----------------------------------------------------------
+//
+// Calculada por EpistechBackend directamente de la BD de OpManager (solo lectura). Cada consulta tarda unos segundos; el plazo es
+// largo para que una BD lenta falle con un mensaje claro y no cuelgue el chat.
+
+const AVAILABILITY_TIMEOUT_MS = 90000;
+
+/** Arma "?a=1&b=2" con solo los valores que vienen. */
+function queryString(values) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(values)) {
+    if (value != null && String(value).trim() !== "") params.set(key, String(value).trim());
+  }
+  return params.toString() ? `?${params}` : "";
+}
+
+const unwrap = (json) => json?.response ?? json;
+
+/**
+ * Informe del mes: resumen por probe, México combinado y total, más el de los enlaces. Con detalle "completo" suma el desglose por
+ * área y por grupo de enlaces. Las consultas se lanzan juntas.
+ */
+export async function getOpmanagerAvailabilityReport({ month, probe, group, threshold, detalle }) {
+  const full = detalle === "completo";
+  const base = { month, probe, threshold };
+  const get = async (path, values) => unwrap(await getFromEpistech(`/api/opmanager/availability/${path}${queryString(values)}`, { timeoutMs: AVAILABILITY_TIMEOUT_MS }));
+
+  const [summary, groups, links] = await Promise.all([
+    get("summary", base),
+    full ? get("groups", { ...base, group }) : null,
+    get("links/summary", { ...base, group }),
+  ]);
+
+  return {
+    mes: summary.month,
+    periodo: summary.period,
+    parcial: summary.partial,
+    objetivo: summary.target,
+    ajustes: summary.adjustments,
+    equipos: { porProbe: summary.probes, mexicoCombinado: summary.combined, total: summary.total, ...(groups ? { porArea: groups.groups } : {}) },
+    enlaces: { porProbe: links.probes, total: links.total, ...(full ? { porGrupo: links.groups } : {}) },
+    notas: [
+      "Disponibilidad por equipo = 1 - segundos caídos / segundos del mes; el promedio de área y probe es el promedio simple de sus equipos.",
+      "Los ajustes manuales (ajustes.count) mejoran el promedio de equipo, área y probe, pero NO cambian cuántos equipos están encima o debajo del objetivo: esos conteos usan la disponibilidad sin ajuste.",
+      "En enlaces solo cuenta el tiempo caído de la interfaz; si cae el equipo al que pertenece, ese tiempo (parentDown) no cuenta como caída del enlace.",
+      "La pertenencia a grupos se lee en vivo: si cambió desde que se envió un informe, las cifras de ese mes pueden diferir levemente.",
+    ],
+  };
+}
+
+/** Equipos (kind "devices") o enlaces (kind "links") por debajo del objetivo, del peor al mejor o por nombre. */
+export async function getOpmanagerAvailabilityLow({ month, kind, probe, group, threshold, limit, order }) {
+  const common = { month, probe, group, threshold, limit, order };
+  if (kind === "links") {
+    const json = unwrap(await getFromEpistech(`/api/opmanager/availability/links${queryString({ ...common, belowTarget: "true" })}`, { timeoutMs: AVAILABILITY_TIMEOUT_MS }));
+    return { mes: json.month, objetivo: json.target, ajustes: json.adjustments, total: json.total, devueltos: json.returned, orden: json.order, enlaces: json.links };
+  }
+  const json = unwrap(await getFromEpistech(`/api/opmanager/availability/low-devices${queryString(common)}`, { timeoutMs: AVAILABILITY_TIMEOUT_MS }));
+  return { mes: json.month, objetivo: json.target, ajustes: json.adjustments, total: json.total, devueltos: json.returned, orden: json.order, equipos: json.devices };
+}
+
+/**
+ * Ajustes manuales registrados en un mes. Se agrupan por justificación: un corte de fibra repite el mismo texto en decenas de
+ * equipos y listarlo por equipo multiplicaba el tamaño de la respuesta (y los tokens de cada mensaje) sin aportar nada.
+ */
+export async function getOpmanagerAvailabilityAdjustments({ month, probe }) {
+  const json = unwrap(await getFromEpistech(`/api/opmanager/availability/adjustments${queryString({ month, probe })}`, { timeoutMs: AVAILABILITY_TIMEOUT_MS }));
+  const byReason = new Map();
+  for (const item of json.items ?? []) {
+    const key = `${item.probe} ${item.justification}`;
+    if (!byReason.has(key)) {
+      byReason.set(key, { probe: item.probe, justificacion: item.justification, registradoPor: item.updatedBy ?? item.createdBy ?? null, equipos: [] });
+    }
+    byReason.get(key).equipos.push({
+      equipo: item.device,
+      area: item.group,
+      segundosAjustados: item.adjustSeconds,
+      disponibilidadSinAjuste: item.availability,
+      disponibilidadConAjuste: item.availabilityAdjusted,
+    });
+  }
+  return { mes: json.month, totalAjustes: json.total, porJustificacion: [...byReason.values()] };
+}
+
+// ---- Informes en Excel por plantilla (/api/reports) ---------------------------------------------------------------------------------
+
+/**
+ * Pide a EpistechBackend un enlace de descarga de un informe en Excel (tipo + parámetros + análisis opcional). El archivo lo arma
+ * EpistechBackend con su plantilla y las cifras de sus endpoints: aquí solo se pide el enlace y se entrega, nunca se escriben cifras.
+ */
+export async function createReportLink({ type, params, notes, anioConfirmado }) {
+  assertPlausibleMonths([params?.month, params?.from, params?.to], anioConfirmado);
+  const path = `/api/reports/excel/${encodeURIComponent(String(type).trim())}/link`;
+  const url = `${EPISTECH_BACKEND_URL}${path}`;
+  let res;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...internalAuthHeaders() },
+      body: JSON.stringify({ params, notes }),
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch (networkError) {
+    throw new Error(`No se pudo conectar a EpistechBackend en ${url} -- ${networkError.cause?.code || networkError.message}.`);
+  }
+  const json = await res.json().catch(() => null);
+  if (!res.ok) {
+    // 400/404 traen en "details" qué falta o qué tipos existen: se muestra tal cual para que el modelo corrija el pedido.
+    throw new Error(`EpistechBackend ${path} respondió ${res.status}: ${typeof json?.details === "string" ? json.details : JSON.stringify(json)}`);
+  }
+  return json?.response ?? json;
+}
+
+/**
+ * Serie mensual de EQUIPOS MONITOREADOS de OpManager (de enero al mes pedido, por defecto el año en curso). Cada mes es una muestra del
+ * dia 15 (equipos con datos de disponibilidad): sirve para ver la tendencia y el crecimiento, no es el consumo de licencia.
+ * Con por="probe" cada mes trae el desglose por probe (y Mexico combinado).
+ */
+export async function getOpmanagerDeviceCountSeries({ from, to, probe, por }) {
+  const json = unwrap(await getFromEpistech(`/api/opmanager/inventory/device-count${queryString({ from, to, probe })}`, { timeoutMs: AVAILABILITY_TIMEOUT_MS }));
+  const withProbes = por === "probe";
+  const s = json.summary;
+  return {
+    desde: json.from,
+    hasta: json.to,
+    probe: json.probe,
+    muestreo: json.sampling,
+    meses: json.months.map((m) => ({
+      mes: m.month,
+      equipos: m.total,
+      ...(m.recent ? { reciente: true } : {}),
+      ...(m.variation ? { cambioVsMesAnterior: m.variation.change, cambioPct: m.variation.changePct } : {}),
+      ...(withProbes && m.byProbe ? { porProbe: m.byProbe.map((p) => ({ probe: p.probe, equipos: p.devices })), mexicoCombinado: m.combined?.[0]?.devices ?? null } : {}),
+      ...(m.note ? { nota: m.note } : {}),
+    })),
+    resumen: s
+      ? {
+          desde: s.from,
+          hasta: s.to,
+          equiposAlInicio: s.start,
+          equiposAlFinal: s.end,
+          cambio: s.change,
+          cambioPct: s.changePct,
+          promedioMensualEquipos: s.averageMonthlyChange,
+          promedioMensualPct: s.averageMonthlyPct,
+          promedioCompuestoMensualPct: s.compoundMonthlyPct,
+          mesesUsados: s.monthsUsed,
+        }
+      : null,
+    notas: json.notes,
+  };
+}
+
+/**
+ * MONITORES de uno o varios equipos de OpManager (API de OpManager, solo lectura): que se mide, protocolo, intervalo, estado, ultimo valor
+ * y, con "detalle", los umbrales. EPISTECH resuelve el equipo por nombre o IP y resume la respuesta; aqui solo se pasan los parametros.
+ */
+export async function getOpmanagerDeviceMonitors({ device, name, eeProbeID, grupo, buscar, soloProblemas, limit, detalle }) {
+  const json = unwrap(
+    await getFromEpistech(`/api/opmanager/device-monitors${queryString({ device, name, eeProbeID, grupo, buscar, soloProblemas, limit, detalle })}`, {
+      timeoutMs: DEVICE_MONITORS_TIMEOUT_MS,
+    })
+  );
+  return json;
+}
+
+// Cada equipo pide su lista de monitores a la API de OpManager y, con "detalle", hasta 25 umbrales (3 a la vez): puede tardar.
+const DEVICE_MONITORS_TIMEOUT_MS = 90000;
+
+// Un mes de hace más de 18 meses casi siempre es un año mal supuesto por el modelo (pidió "octubre" y puso 2023). OpManager sí
+// conserva esos datos, así que EPISTECH no lo rechaza: se frena aquí y se obliga a confirmar el año con el usuario.
+const MAX_MONTHS_BACK = 18;
+function assertPlausibleMonths(months, confirmed) {
+  if (confirmed) return;
+  const now = new Date();
+  const current = now.getUTCFullYear() * 12 + now.getUTCMonth();
+  for (const month of months) {
+    const m = /^(\d{4})-(\d{2})$/.exec(String(month ?? ""));
+    if (!m) continue;
+    if (current - (Number(m[1]) * 12 + Number(m[2]) - 1) > MAX_MONTHS_BACK) {
+      throw new Error(
+        `El mes ${month} es de hace más de ${MAX_MONTHS_BACK} meses (hoy es ${now.toISOString().slice(0, 10)}). Casi seguro el año está mal: pregúntale al usuario de qué año quiere el informe. Solo si él lo confirma de forma explícita, vuelve a llamar con anioConfirmado=true.`
+      );
+    }
+  }
+}
+
+// ---- Capacidad mensual de OpManager (/api/opmanager/capacity/*) -------------------------------------------------------------------
+// CPU, memoria y disco por equipo, interfaces saturadas y cobertura de monitoreo, calculados por EpistechBackend de la BD de OpManager
+// (solo lectura). Cada consulta tarda unos segundos; el resumen lanza varias.
+
+const CAPACITY_TIMEOUT_MS = 120000;
+const CAPACITY_SECTIONS = ["resumen", "comparacion", "promedio_alto", "interfaces", "cobertura", "clase_monitoreo"];
+
+const capacityStatusCounts = (rows) => {
+  const out = { aumentaron: 0, disminuyeron: 0, sinCambio: 0, sinComparacion: 0 };
+  for (const row of rows) {
+    if (/Increased/.test(row.status)) out.aumentaron += 1;
+    else if (/Decreased/.test(row.status)) out.disminuyeron += 1;
+    else if (/Unchanged/.test(row.status)) out.sinCambio += 1;
+    else out.sinComparacion += 1;
+  }
+  return out;
+};
+
+const capacityComparisonRow = (r) => ({ area: r.area, metrica: r.metric, equipo: r.device, ip: r.ip, mesAnterior: r.prevAvg, mesActual: r.currAvg, estado: r.status });
+const capacityHighRow = (r) => ({ area: r.area, metrica: r.metric, equipo: r.device, ip: r.ip, promedio: r.avg, maximo: r.max });
+const capacityInterfaceRow = (r) => ({
+  area: r.area,
+  equipo: r.device,
+  interfaz: r.interface,
+  ...(r.interfaceGroup ? { grupoInterfaz: r.interfaceGroup } : {}),
+  velocidadMbps: r.speedMbps,
+  maxTx: r.maxTx,
+  avgTx: r.avgTx,
+  maxRx: r.maxRx,
+  avgRx: r.avgRx,
+  ...(r.note ? { observacion: r.note } : {}),
+});
+const capacityCoverageRow = (r) => ({ area: r.area, equipos: r.devices, conMonitoreo: r.monitored, soloIcmp: r.forcedIcmp, pendiente: r.pending, pctConMonitoreo: r.pctMonitored });
+
+/**
+ * Capacidad mensual de un país. seccion "resumen" (default) junta las cuatro vistas con sus conteos y los primeros casos de cada una; las
+ * demás secciones devuelven solo esa vista con hasta `limit` filas (default 40, máximo 100).
+ */
+export async function getOpmanagerCapacityReport({ country, from, to, seccion, limit, cpuThreshold, memoryThreshold, diskThreshold, interfaceThreshold, highAvgThreshold, anioConfirmado }) {
+  assertPlausibleMonths([from, to], anioConfirmado);
+  const section = seccion ?? "resumen";
+  if (!CAPACITY_SECTIONS.includes(section)) throw new Error(`Sección no válida: ${section}. Usa una de ${CAPACITY_SECTIONS.join(", ")}.`);
+  const max = Math.min(Math.max(Number(limit) || 40, 1), 100);
+  const top = section === "resumen" ? 10 : max;
+  const get = async (path, values) => unwrap(await getFromEpistech(`/api/opmanager/capacity/${path}${queryString(values)}`, { timeoutMs: CAPACITY_TIMEOUT_MS }));
+  const comparison = () => get("comparison", { country, from, to, cpuThreshold, memoryThreshold, diskThreshold });
+  const highAvg = () => get("high-avg", { country, month: to, threshold: highAvgThreshold });
+  const interfaces = () => get("interfaces", { country, month: to, threshold: interfaceThreshold });
+  const coverage = () => get("coverage", { country, month: to });
+
+  const shapeComparison = (d) => ({
+    umbrales: d.thresholds,
+    equipos: d.devices,
+    filas: d.rows.length,
+    porEstado: capacityStatusCounts(d.rows),
+    ...(section === "resumen" ? {} : { devueltas: Math.min(d.rows.length, top) }),
+    casos: d.rows.slice(0, top).map(capacityComparisonRow),
+  });
+  const shapeHigh = (d) => ({ umbral: d.threshold, mes: d.month, equipos: d.devices, casos: d.rows.slice(0, top).map(capacityHighRow) });
+  const shapeInterfaces = (d) => ({
+    umbral: d.threshold,
+    mes: d.month,
+    medibles: d.interfaces.measurable,
+    virtualesExcluidas: d.interfaces.virtual,
+    sobreUmbral: d.interfaces.over,
+    picoMayorA100PorCiento: d.interfaces.spurious,
+    casos: d.rows.slice(0, top).map(capacityInterfaceRow),
+  });
+  const shapeCoverage = (d) => ({ mes: d.month, total: d.total, sinDatosEseMes: d.noData, sinGrupoNiArea: d.unassigned, porArea: d.rows.map(capacityCoverageRow) });
+  const PERIOD = (d) => ({ pais: d.country, mesAnterior: d.from, mesActual: d.to ?? d.month, parcial: d.partial });
+
+  if (section === "comparacion") {
+    const d = await comparison();
+    return { pais: d.country, mesAnterior: d.from, mesActual: d.to, parcial: d.partial, ...shapeComparison(d), notas: d.notes };
+  }
+  if (section === "promedio_alto") {
+    const d = await highAvg();
+    return { pais: d.country, parcial: d.partial, ...shapeHigh(d), notas: d.notes };
+  }
+  if (section === "interfaces") {
+    const d = await interfaces();
+    return { pais: d.country, parcial: d.partial, ...shapeInterfaces(d), notas: d.notes };
+  }
+  if (section === "cobertura") {
+    const d = await coverage();
+    return { pais: d.country, ...shapeCoverage(d), notas: d.notes };
+  }
+  if (section === "clase_monitoreo") {
+    const d = await get("class-review", { country, month: to });
+    const open = d.rows.filter((r) => r.status !== "Coincide");
+    return {
+      pais: d.country,
+      mes: d.month,
+      equipos: d.devices,
+      pendientes: d.pending,
+      noCoinciden: d.mismatch,
+      devueltos: Math.min(open.length, top),
+      casos: open.slice(0, top).map((r) => ({ area: r.area, equipo: r.device, ip: r.ip, claseDeducida: r.deducedClass, claseEnOpManager: r.fieldClass, estado: r.status })),
+      notas: d.notes,
+    };
+  }
+
+  // resumen: las vistas se piden juntas (cada una carga el padrón del país; la BD lo aguanta)
+  const [cmp, high, ifs, cov] = await Promise.all([comparison(), highAvg(), interfaces(), coverage()]);
+  return {
+    ...PERIOD(cmp),
+    comparacion: shapeComparison(cmp),
+    promedioAlto: shapeHigh(high),
+    interfaces: shapeInterfaces(ifs),
+    cobertura: shapeCoverage(cov),
+    notas: [...cmp.notes, ...ifs.notes.slice(-1), ...cov.notes.slice(0, 2)],
+  };
+}

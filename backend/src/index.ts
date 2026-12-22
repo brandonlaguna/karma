@@ -8,6 +8,9 @@ import { executeTool } from "./toolExecutor/index.js";
 import { getConversation, saveConversation, createConversationId } from "./conversations.js";
 import { activeVendors } from "./prompts/vendors.js";
 import { composeTriagePrompt, composeGeneralPrompt } from "./prompts/compose.js";
+import { MASSIVE_ALERTS_SYSTEM_PROMPT } from "./prompts/massive.js";
+import { buildAttachedAlertsBlock, DEFAULT_MASSIVE_REQUEST, DEFAULT_TIME_ZONE, MAX_ATTACHED_ALERTS } from "./massiveAlerts.js";
+import { extractKnowledgeSources, groundStepsSection } from "./groundingCheck.js";
 
 // Vendors con herramientas activas en este despliegue (ENABLED_VENDORS; vacío = todos). Mismo criterio que el MCP server.
 const ACTIVE_VENDORS = activeVendors();
@@ -114,6 +117,11 @@ const ALERT_TRIAGE_SYSTEM_PROMPT = composeTriagePrompt(ACTIVE_VENDORS);
 */
 const GENERAL_ASSISTANT_SYSTEM_PROMPT = composeGeneralPrompt(ACTIVE_VENDORS);
 
+// Zona horaria con la que se muestran las horas en el análisis de alertas masivas (GMT-5 por defecto: la del flujo de n8n).
+const MASSIVE_TIME_ZONE = process.env.MASSIVE_TIMEZONE || DEFAULT_TIME_ZONE;
+// Temperatura del análisis de alertas masivas: baja, porque se pide un análisis literal y determinista (el flujo de n8n usaba 0.1).
+const MASSIVE_TEMPERATURE = Number(process.env.MASSIVE_TEMPERATURE) || 0.1;
+
 app.get("/health", (_, res) => {
 
   // provider/model: para comprobar desde fuera con qué modelo está corriendo
@@ -131,7 +139,7 @@ app.post("/chat", async (req, res) => {
   try {
 
     const {
-      message,
+      message: incomingMessage,
       // Ver DEFAULT_MODEL arriba -- depende de AI_PROVIDER (LOCAL_MODEL
       // para Ollama, CHAT_MODEL para OpenAI). Ej. "qwen3:8b" hace OOM en
       // un host con ~4GB disponibles para Ollama en CPU-only -- ahí
@@ -172,8 +180,24 @@ app.post("/chat", async (req, res) => {
       // PRIMER mensaje de una conversación nueva. Ver el fix arriba de
       // ALERT_TRIAGE_SYSTEM_PROMPT: el backend pre-carga la alerta acá
       // mismo, no se le pide al modelo que transcriba este ID.
-      alertId
+      alertId,
+      // Alertas del grupo a analizar -- SOLO con context: "massive_alerts" y en el PRIMER mensaje de la conversación. Llegan ya
+      // enriquecidas por EPISTECH (equipo, IP, propiedades, topología); ver massiveAlerts.ts para cómo se presentan al modelo.
+      attachedAlerts
     } = req.body;
+
+    // El análisis de alertas masivas tiene su pedido inicial fijo: el cliente puede mandarlo vacío.
+    const message =
+      typeof incomingMessage === "string" && incomingMessage.trim() !== ""
+        ? incomingMessage
+        : context === "massive_alerts"
+          ? DEFAULT_MASSIVE_REQUEST
+          : incomingMessage;
+
+    const isNewMassiveAnalysis = context === "massive_alerts" && !getConversation(incomingConversationId);
+    if (isNewMassiveAnalysis && !(Array.isArray(attachedAlerts) && attachedAlerts.length > 0)) {
+      return res.status(400).json({ error: 'Faltan las alertas a analizar: context "massive_alerts" requiere "attachedAlerts" (una lista con al menos una alerta).' });
+    }
 
     /*
       DESCUBRIR TOOLS EN VIVO
@@ -195,7 +219,8 @@ app.post("/chat", async (req, res) => {
     const messages: any[] = existingConversation
       ? [...existingConversation.messages, { role: "user", content: message }]
       : await (async () => {
-          const baseSystemPrompt = context === "alert_triage" ? ALERT_TRIAGE_SYSTEM_PROMPT : systemPrompt;
+          const baseSystemPrompt =
+            context === "alert_triage" ? ALERT_TRIAGE_SYSTEM_PROMPT : context === "massive_alerts" ? MASSIVE_ALERTS_SYSTEM_PROMPT : systemPrompt;
           // "/no_think" es el flag propio de Qwen3 para desactivar su
           // modo "thinking" -- no existe en la API de OpenAI ni en la de
           // Claude, así que solo se agrega corriendo contra Ollama.
@@ -241,6 +266,18 @@ app.post("/chat", async (req, res) => {
                   `${error.message}). Si la necesitas, llama a "get_alert_by_id" con ` +
                   `exactamente este ID: ${alertId} -- no inventes ni uses otro.`
               });
+            }
+          }
+
+          // Alertas masivas: el bloque con los hechos del grupo (horas, ventana, correlación) y la lista de alertas va como mensaje de
+          // sistema, ya calculado. Con más de MAX_ATTACHED_ALERTS solo se incluyen las primeras y el propio bloque lo declara.
+          if (context === "massive_alerts") {
+            initialMessages.push({
+              role: "system",
+              content: buildAttachedAlertsBlock(attachedAlerts, { timeZone: MASSIVE_TIME_ZONE })
+            });
+            if (Array.isArray(attachedAlerts) && attachedAlerts.length > MAX_ATTACHED_ALERTS) {
+              console.warn(`Análisis masivo: llegaron ${attachedAlerts.length} alertas, se usan las primeras ${MAX_ATTACHED_ALERTS}.`);
             }
           }
 
@@ -291,6 +328,18 @@ app.post("/chat", async (req, res) => {
       }
     };
 
+    // Análisis de alertas masivas: la sección de pasos solo puede citar documentos que search_knowledge_base devolvió DE VERDAD en esta
+    // conversación. Un modelo pequeño inventa procedimientos aunque el prompt lo prohíba (ver groundingCheck.ts); aquí se verifica en
+    // código y, si hay citas sin respaldo, la sección se sustituye por "no hay procedimiento documentado".
+    const groundIfMassive = (text: any, conversation: unknown): any => {
+      if (context !== "massive_alerts" || typeof text !== "string") return text;
+      const checked = groundStepsSection(text, extractKnowledgeSources(JSON.stringify(conversation)));
+      if (checked.changed) {
+        console.warn(`Análisis masivo: se descartó la sección de pasos (${checked.reason}); citas sin respaldo: ${JSON.stringify(checked.ungrounded)}`);
+      }
+      return checked.text;
+    };
+
     // Claude: su propio loop nativo (otro formato de mensajes y de tools).
     if (AI_PROVIDER === "anthropic") {
       const result = await runAnthropicChat({
@@ -305,7 +354,7 @@ app.post("/chat", async (req, res) => {
       saveConversation(conversationId, result.messages);
 
       return res.json({
-        response: result.text,
+        response: groundIfMassive(result.text, result.messages),
         toolCalls: toolCallsLog,
         ...(result.truncated ? { truncated: true } : {}),
         conversationId,
@@ -323,7 +372,7 @@ app.post("/chat", async (req, res) => {
         model,
         messages,
         tools,
-        temperature: 0.6
+        temperature: context === "massive_alerts" ? MASSIVE_TEMPERATURE : 0.6
       });
 
       const assistantMessage = completion.choices[0].message;
@@ -333,6 +382,8 @@ app.post("/chat", async (req, res) => {
         SIN TOOL CALLS -> esta es la respuesta final.
       */
       if (!assistantMessage.tool_calls?.length) {
+        // Se corrige ANTES de guardar: las preguntas de seguimiento deben ver la respuesta ya verificada, no la original.
+        assistantMessage.content = groundIfMassive(assistantMessage.content, messages) ?? assistantMessage.content;
         saveConversation(conversationId, messages);
         return res.json({
           response: assistantMessage.content,
@@ -401,13 +452,15 @@ app.post("/chat", async (req, res) => {
       ]
     });
 
+    const forcedText = groundIfMassive(forcedCompletion.choices[0].message.content, messages);
+
     saveConversation(conversationId, [
       ...messages,
-      { role: "assistant", content: forcedCompletion.choices[0].message.content }
+      { role: "assistant", content: forcedText }
     ]);
 
     return res.json({
-      response: forcedCompletion.choices[0].message.content,
+      response: forcedText,
       toolCalls: toolCallsLog,
       truncated: true,
       conversationId,

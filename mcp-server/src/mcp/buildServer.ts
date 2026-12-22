@@ -421,6 +421,249 @@ export function buildServer() {
     }
   );
 
+  const monthSchema = z
+    .string()
+    .regex(/^\d{4}-(0[1-9]|1[0-2])$/)
+    .describe('Mes en formato AAAA-MM, p. ej. "2026-11". Para "el mes pasado" calcúlalo con la fecha actual (get_current_time).');
+  const probeSchema = z
+    .string()
+    .min(2)
+    .optional()
+    .describe('Uno o varios probes separados por coma, p. ej. "Colombia" o "Probe Peru,Chile". "mexico" = MX Ser + MX Red. Se omite para todos.');
+  const groupSchema = z
+    .string()
+    .min(2)
+    .optional()
+    .describe('Solo los grupos (áreas) cuyo nombre contenga este texto, p. ej. "L2L", "MPLS" o "Servidores". Sin tildes ni mayúsculas.');
+  const thresholdSchema = z.number().min(0).max(100).optional().describe("Objetivo de disponibilidad en % (default 99.5).");
+
+  registerForVendor(
+    "opmanager",
+    "get_opmanager_availability_report",
+    {
+      title: "Informe mensual de disponibilidad de OpManager",
+      description:
+        "Informe de DISPONIBILIDAD de un mes cerrado (o parcial) calculado de la BD de OpManager, el mismo que se envía al cliente cada mes: promedio por probe (país), México combinado (MX Ser + MX Red), total, cuántos equipos están encima y debajo del objetivo (99,5 %), y lo mismo para los ENLACES (interfaces de los grupos L2L, MPLS y Enlaces Internet). Es la herramienta para \"arma el informe de disponibilidad de noviembre\", \"¿cómo cerró Argentina?\", \"¿qué disponibilidad tuvo Colombia?\". Con detalle=\"completo\" suma el desglose por ÁREA (grupo de OpManager) y por grupo de enlaces. Distinta de get_opmanager_active_overview, que cuenta alertas abiertas ahora: esta mide el tiempo caído del mes. Las cifras son exactas: cítalas con su mes y NO inventes la causa de una disponibilidad baja; para ver QUÉ equipos la bajan usa get_opmanager_availability_low. Si \"ajustes.count\" es mayor que 0 hay ajustes manuales (p. ej. cortes de fibra del proveedor) que mejoran el promedio pero no los conteos encima/debajo del objetivo: dilo. Si \"parcial\" es true el mes no ha terminado.",
+      inputSchema: {
+        month: monthSchema,
+        probe: probeSchema,
+        group: groupSchema,
+        threshold: thresholdSchema,
+        detalle: z
+          .enum(["resumen", "completo"])
+          .optional()
+          .describe('"resumen" (default): por probe y total. "completo": agrega el desglose por área y por grupo de enlaces (respuesta más larga).'),
+      },
+    },
+    async ({ month, probe, group, threshold, detalle }) => {
+      const result = await epistech.getOpmanagerAvailabilityReport({ month, probe, group, threshold, detalle });
+      return { content: [{ type: "text", text: JSON.stringify(withSourceScope("OpManager", "Zabbix", result)) }] };
+    }
+  );
+
+  registerForVendor(
+    "opmanager",
+    "get_opmanager_availability_low",
+    {
+      title: "Equipos o enlaces de OpManager por debajo del objetivo de disponibilidad",
+      description:
+        "Lista los EQUIPOS (kind=\"devices\", default) o ENLACES (kind=\"links\") que cerraron un mes por debajo del objetivo de disponibilidad, del peor al mejor, con su probe, área, porcentaje y duración de la caída. Para equipos trae además el ajuste manual (segundos, porcentaje corregido y justificación) si lo tienen. Úsala para \"¿qué equipos bajan la disponibilidad de Argentina?\", \"¿qué enlaces están por debajo?\", \"¿por qué Argentina tiene 99,25?\". Si muchos equipos del MISMO sitio (mismo prefijo, p. ej. AR_CBA1_) tienen casi el mismo tiempo de caída, es la señal de un corte del enlace del sitio y no de fallas individuales: dilo como hipótesis y que se confirme con Redes o el ticket; NO afirmes la causa. En enlaces, \"parentDown\" es el tiempo que la interfaz estuvo inalcanzable porque cayó su equipo y no cuenta como caída del enlace. \"total\" es todo lo que cumple el filtro; \"devueltos\" lo que se lista (hasta limit).",
+      inputSchema: {
+        month: monthSchema,
+        kind: z.enum(["devices", "links"]).optional().describe('"devices" (default) o "links".'),
+        probe: probeSchema,
+        group: groupSchema,
+        threshold: thresholdSchema,
+        limit: z.number().int().min(1).max(200).optional().describe("Cuántos listar (default 100, máximo 200)."),
+        order: z.enum(["worst", "name"]).optional().describe('"worst" (default) = menor disponibilidad primero; "name" = por probe, área y nombre.'),
+      },
+    },
+    async ({ month, kind, probe, group, threshold, limit, order }) => {
+      const result = await epistech.getOpmanagerAvailabilityLow({ month, kind, probe, group, threshold, limit, order });
+      return { content: [{ type: "text", text: JSON.stringify(withSourceScope("OpManager", "Zabbix", result)) }] };
+    }
+  );
+
+  registerForVendor(
+    "opmanager",
+    "get_opmanager_availability_adjustments",
+    {
+      title: "Ajustes manuales de disponibilidad de OpManager",
+      description:
+        "Ajustes manuales registrados en un mes: equipo, probe, área, segundos descontados, disponibilidad sin ajuste y con ajuste, justificación y quién los registró. Se hacen cuando un equipo bajó su porcentaje de forma ajena a su operación (p. ej. corte de fibra del proveedor con el equipo operativo). Úsala para \"¿qué ajustes tiene noviembre?\" o para justificar una cifra. Solo LEE: esta herramienta no registra ni borra ajustes, eso lo hace una persona autorizada.",
+      inputSchema: {
+        month: monthSchema,
+        probe: probeSchema,
+      },
+    },
+    async ({ month, probe }) => {
+      const result = await epistech.getOpmanagerAvailabilityAdjustments({ month, probe });
+      return { content: [{ type: "text", text: JSON.stringify(withSourceScope("OpManager", "Zabbix", result)) }] };
+    }
+  );
+
+  registerForVendor(
+    "opmanager",
+    "get_opmanager_device_count_series",
+    {
+      title: "Equipos monitoreados en OpManager mes a mes",
+      description:
+        "Cuántos EQUIPOS (dispositivos) tiene monitoreados OpManager en cada mes y cuánto crecieron: serie mensual con el cambio contra el mes anterior y un resumen (equipos al inicio y al final, cambio total, promedio mensual en equipos y en %). Úsala para \"¿cuántos dispositivos teníamos en marzo?\", \"¿cuánto hemos crecido este año?\", \"¿cuántos equipos monitoreamos por país?\", \"¿necesitamos más licencias?\" (aporta la tendencia). Sin from/to devuelve de enero al mes en curso; con por=\"probe\" cada mes trae el desglose por probe (país) y México combinado (MX Ser + MX Red). Distinta de get_opmanager_active_overview (alertas abiertas ahora) y de los informes de disponibilidad: esta cuenta equipos. LÍMITES que debes decir al presentar la cifra: (1) cada mes es una MUESTRA del día 15 (equipos con datos de disponibilidad ese día), no un inventario exacto; (2) cuenta los equipos que existen hoy: los eliminados después no aparecen en meses anteriores, así que las cifras antiguas pueden estar algo bajas y el crecimiento algo alto; (3) NO es el consumo de licencia de OpManager (eso lo define el contrato y su edición): para decidir sobre licencias compara con el límite contratado, que esta herramienta no conoce; (4) un mes marcado \"reciente\" es una muestra de los últimos días y no entra en el resumen. Cita siempre el mes de cada cifra y no inventes causas del crecimiento.",
+      inputSchema: {
+        from: z
+          .string()
+          .regex(/^\d{4}-(0[1-9]|1[0-2])$/)
+          .optional()
+          .describe('Primer mes AAAA-MM, p. ej. "2026-01". Se omite para empezar en enero del año de "to".'),
+        to: z
+          .string()
+          .regex(/^\d{4}-(0[1-9]|1[0-2])$/)
+          .optional()
+          .describe('Último mes AAAA-MM, p. ej. "2026-11". Se omite para llegar al mes en curso. Calcula "el mes pasado" con la fecha actual (get_current_time).'),
+        probe: probeSchema,
+        por: z
+          .enum(["total", "probe"])
+          .optional()
+          .describe('"total" (default): una cifra por mes. "probe": agrega el desglose por probe (país) en cada mes (respuesta más larga).'),
+      },
+    },
+    async ({ from, to, probe, por }) => {
+      const result = await epistech.getOpmanagerDeviceCountSeries({ from, to, probe, por });
+      return { content: [{ type: "text", text: JSON.stringify(withSourceScope("OpManager", "Zabbix", result)) }] };
+    }
+  );
+
+  registerForVendor(
+    "opmanager",
+    "get_opmanager_device_monitors",
+    {
+      title: "Monitores configurados de un equipo (OpManager)",
+      description:
+        "Qué se MONITOREA en uno o varios equipos de OpManager y cómo: por cada monitor, su nombre (CPU, memoria, particiones, servicios...), protocolo (SNMP, WMI, CLI, VMware...), cada cuántos minutos se lee, si está activo, su estado, el último valor leído y, si pides el detalle, sus UMBRALES (crítico y advertencia). Úsala para \"¿qué monitores tiene el servidor X?\", \"¿con qué protocolo se monitorea?\", \"¿qué umbral tiene el disco C:?\", \"¿está monitoreado el servicio Y?\", \"¿qué monitores no están leyendo datos?\". Recibe el equipo por nombre o IP (\"device\"; hasta 5 separados por coma): EPISTECH lo busca en OpManager. Si el texto coincide con varios equipos devuelve \"ambiguo\" con candidatos: pregúntale al usuario cuál es (probe o IP) y vuelve a llamar con su \"nombreInterno\" en \"device\"; no adivines. Si es \"noEncontrado\", díselo. Con una alerta a mano pásale solo su \"entity\" (campo de json_result, tal cual) y la tool resuelve el equipo y su probe; en ese caso no uses \"device\". Para un equipo con muchos monitores la lista viene acotada (\"truncado\": true): filtra con \"grupo\" (rendimiento, servidor, servicios, procesos...), \"buscar\" (texto del nombre, p. ej. \"C:\" o \"CPU\") o \"soloProblemas\" en vez de pedir todo. Los UMBRALES solo se consultan con \"detalle\" (cuántos monitores de rendimiento, máx. 25 por equipo, cada uno es una consulta a OpManager): úsalo SOLO cuando pregunten por umbrales y combínalo con \"buscar\" para pedir pocos; si \"umbrales\" no aparece, no se consultaron: no los inventes. \"sinLectura\" = monitor de rendimiento sin valor ni hora de lectura: no está recogiendo datos. Es la configuración y el último valor en el momento de la consulta, no un histórico: para tendencias usa las gráficas. Solo lectura.",
+      inputSchema: {
+        device: z
+          .string()
+          .min(2)
+          .optional()
+          .describe('Nombre del equipo, IP, o varios separados por coma (máx. 5). También vale el nombreInterno ("{host o IP}.{probeID}") que devolvió un resultado "ambiguo".'),
+        entity: z
+          .string()
+          .optional()
+          .describe('Campo "entity" de la alerta cruda (json_result), tal cual. Es lo normal al investigar una alerta: la tool obtiene de OpManager el equipo y su probeID, no los armes tú.'),
+        name: z.string().optional().describe('Solo si NO usas "device" ni "entity": el "source" de la alerta (formato "{ip}.{probeID}")'),
+        eeProbeID: z.string().optional().describe('Solo si usas "name": el probeID del equipo'),
+        grupo: z.string().min(2).optional().describe('Solo los monitores de ese grupo (el nombre contiene el texto): "rendimiento", "servidor", "servicios", "procesos", "URL"...'),
+        buscar: z.string().min(1).optional().describe('Solo los monitores cuyo nombre contenga este texto (sin importar mayúsculas ni tildes), p. ej. "C:" o "memoria".'),
+        soloProblemas: z.boolean().optional().describe("true: solo monitores con estado distinto de Normal, inactivos o sin lectura."),
+        limit: z.number().int().min(1).max(100).optional().describe("Monitores a listar por equipo (default 40, máximo 100)."),
+        detalle: z.number().int().min(1).max(25).optional().describe("Cuántos monitores de rendimiento traen sus umbrales (cada uno es una consulta a OpManager). Se omite si no preguntan por umbrales."),
+      },
+    },
+    async ({ device, entity, name, eeProbeID, grupo, buscar, soloProblemas, limit, detalle }) => {
+      // Con el "entity" de una alerta se resuelve el equipo igual que en get_device_notes (source "{ip}.{probeID}" y probeID).
+      const target = !device && entity ? await opmanager.resolveAlarmDevice({ entity }) : null;
+      const result = await epistech.getOpmanagerDeviceMonitors({
+        device,
+        name: target?.source ?? name,
+        eeProbeID: target?.eeProbeID ?? eeProbeID,
+        grupo,
+        buscar,
+        soloProblemas,
+        limit,
+        detalle,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(withSourceScope("OpManager", "Zabbix", result)) }] };
+    }
+  );
+
+  // Capacidad mensual de un país (CPU, memoria y disco por equipo, interfaces saturadas y cobertura de monitoreo), calculada por EPISTECH
+  // de la BD de OpManager. Es la misma fuente del informe en Excel "capacity".
+  const capacityMonth = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
+  registerForVendor(
+    "opmanager",
+    "get_opmanager_capacity_report",
+    {
+      title: "Capacidad mensual de OpManager por país",
+      description:
+        'Capacidad de un PAÍS comparando dos meses, calculada de la BD de OpManager: equipos cuyo promedio de CPU, memoria o disco superó el umbral (con su promedio de cada mes y si subió o bajó), equipos con promedio alto (> 95 %), interfaces cuyo pico de utilización (entrada o salida) superó 95 % del enlace, y cobertura de monitoreo por área (con monitoreo, solo ping, pendientes de clasificar). Es la herramienta para "¿cómo vamos de capacidad en México?", "¿qué servidores tienen la memoria alta?", "¿qué interfaces están saturadas?", "¿cuántos equipos solo tienen ping?". Con seccion="resumen" (default) trae las cuatro vistas con sus conteos y los 10 primeros casos de cada una; con otra sección trae solo esa vista con más filas ("comparacion", "promedio_alto", "interfaces", "cobertura" o "clase_monitoreo" = equipos cuya clase en OpManager está vacía o no coincide con sus monitores). Países: mexico, colombia, argentina, chile, peru, usns. "from" es el mes anterior y "to" el actual (AAAA-MM). Si el usuario no dice el año, llama primero a get_current_time y usa SU año ("octubre y noviembre" = los más recientes que ya terminaron); nunca supongas el año. Las cifras son exactas: cítalas con su mes y NO inventes la causa de un consumo alto. El promedio puede diferir ±1 punto del que muestra OpManager en su reporte: no lo presentes como error. La cobertura es la del mes "to": cuenta los equipos que dejaron datos ese mes y los que reportaron por SNMP, WMI, CLI o VMware (un monitor desactivado no cuenta). Los picos de interfaz mayores a 100 % son una muestra espuria de OpManager (se listan aparte). Si "parcial" es true el mes no ha terminado.',
+      inputSchema: {
+        country: z.string().min(2).describe("País: mexico, colombia, argentina, chile, peru o usns."),
+        from: capacityMonth.describe('Mes anterior AAAA-MM, p. ej. "2026-10".'),
+        to: capacityMonth.describe('Mes actual AAAA-MM, p. ej. "2026-11". Las interfaces y el promedio alto son de este mes.'),
+        seccion: z
+          .enum(["resumen", "comparacion", "promedio_alto", "interfaces", "cobertura", "clase_monitoreo"])
+          .optional()
+          .describe('Qué vista traer. "resumen" (default) junta las cuatro con los 10 primeros casos de cada una.'),
+        limit: z.number().int().min(1).max(100).optional().describe("Filas por vista cuando seccion no es resumen (default 40, máximo 100)."),
+        cpuThreshold: z.number().min(1).max(100).optional().describe("Umbral de promedio de CPU en % (default 90)."),
+        memoryThreshold: z.number().min(1).max(100).optional().describe("Umbral de promedio de memoria en % (default 90)."),
+        diskThreshold: z.number().min(1).max(100).optional().describe("Umbral de promedio de disco en % (default 85)."),
+        interfaceThreshold: z.number().min(1).max(100).optional().describe("Umbral de pico de utilización de interfaces en % (default 95)."),
+        highAvgThreshold: z.number().min(1).max(100).optional().describe("Umbral de la vista de promedio alto en % (default 95)."),
+        anioConfirmado: z.boolean().optional().describe("true SOLO si el usuario pidió de forma explícita un mes de hace más de 18 meses. Nunca lo pongas por tu cuenta."),
+      },
+    },
+    async (args) => {
+      const result = await epistech.getOpmanagerCapacityReport(args);
+      return { content: [{ type: "text", text: JSON.stringify(withSourceScope("OpManager", "Zabbix", result)) }] };
+    }
+  );
+
+  // Informes que EPISTECH sabe armar (sus plantillas en EpistechBackend/integration/reports/templates). El modelo debe elegir el tipo
+  // de forma explícita: nunca se le pide "el informe" a secas. Agregar un informe = una entrada aquí (y su plantilla en EPISTECH).
+  const REPORT_TYPES = {
+    availability: {
+      name: "Reporte de disponibilidad de dispositivos y enlaces de OpManager",
+      detail:
+        'Disponibilidad mensual por probe (país) y área, equipos por debajo del objetivo (99,5 %), enlaces (interfaces L2L, MPLS e Internet) y los ajustes manuales del mes. Hojas: Resumen, Áreas, Equipos bajo objetivo, Enlaces, Ajustes y Análisis. Parámetros: month AAAA-MM (obligatorio); probe, group y threshold (opcionales).',
+    },
+    capacity: {
+      name: "Reporte de capacidad mensual de OpManager (CPU, memoria, disco e interfaces)",
+      detail:
+        'Capacidad de un país comparando dos meses: cobertura de monitoreo por área, clase de monitoreo por equipo (deducida de los monitores frente a la del campo de OpManager), equipos que superaron el umbral de CPU/memoria/disco, equipos con promedio mayor a 95 % e interfaces con pico mayor a 95 %. Hojas: Cobertura, Clase de monitoreo, Capacity Comparison, Equipo actual AVG>95%, Interfaces Max>95% y Análisis. Parámetros: country (mexico, colombia, argentina, chile, peru, usns), from (mes anterior AAAA-MM) y to (mes actual AAAA-MM), todos obligatorios; opcionales cpuThreshold, memoryThreshold, diskThreshold, highAvgThreshold e interfaceThreshold.',
+    },
+  } as const;
+  const reportTypeCatalog = Object.entries(REPORT_TYPES)
+    .map(([key, info]) => `- type="${key}": ${info.name}. ${info.detail}`)
+    .join("\n");
+
+  registerForVendor(
+    "opmanager",
+    "generate_report",
+    {
+      title: "Generar informe en Excel",
+      description: `Genera un informe en Excel y devuelve el ENLACE de descarga (vence en una hora). Úsala cuando pidan el ARCHIVO de un informe concreto ("genérame el reporte de disponibilidad de noviembre", "pásame el Excel de disponibilidad"). SIEMPRE indica el tipo de informe en "type": no existe un informe genérico y es importante que quede identificado. Si la petición NO dice qué informe es (p. ej. solo "genérame el informe de noviembre"), NO asumas el tipo aunque hoy exista uno solo: pregunta cuál quiere y lista los tipos por su nombre. Llámala solo cuando el informe quede claro (lo nombran, p. ej. "reporte de disponibilidad", o lo confirman). Si el tipo que piden no está en esta lista, di que no existe y ofrece los que hay. Tipos disponibles:
+${reportTypeCatalog}
+El archivo lo arma EPISTECH con su plantilla y las cifras reales: tú NO escribes cifras en él. Antes de llamarla consulta las herramientas del tema (para disponibilidad, get_opmanager_availability_*; para capacidad, get_opmanager_capacity_report) y redacta un análisis breve en "notes": solo hechos que salgan de esas consultas, máximo ~1500 caracteres, un párrafo por línea, sin inventar causas. Al entregar el enlace nombra siempre el informe y el mes (p. ej. "Reporte de disponibilidad de dispositivos y enlaces, noviembre 2026"), di que vence en una hora y que la hoja "Análisis" la redactaste tú con esas consultas.`,
+      inputSchema: {
+        type: z.enum(Object.keys(REPORT_TYPES) as [keyof typeof REPORT_TYPES]).describe(`Tipo de informe a generar: ${Object.keys(REPORT_TYPES).join(", ")}.`),
+        month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional().describe('Mes AAAA-MM (obligatorio para "availability").'),
+        country: z.string().min(2).optional().describe('País del informe "capacity" (obligatorio para ese tipo): mexico, colombia, argentina, chile, peru o usns.'),
+        from: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional().describe('Mes anterior AAAA-MM (obligatorio para "capacity").'),
+        to: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional().describe('Mes actual AAAA-MM (obligatorio para "capacity").'),
+        cpuThreshold: z.number().min(1).max(100).optional().describe('Umbral de CPU en % del informe "capacity" (default 90).'),
+        memoryThreshold: z.number().min(1).max(100).optional().describe('Umbral de memoria en % del informe "capacity" (default 90).'),
+        diskThreshold: z.number().min(1).max(100).optional().describe('Umbral de disco en % del informe "capacity" (default 85).'),
+        highAvgThreshold: z.number().min(1).max(100).optional().describe('Umbral de promedio alto en % del informe "capacity" (default 95).'),
+        interfaceThreshold: z.number().min(1).max(100).optional().describe('Umbral de pico de interfaces en % del informe "capacity" (default 95).'),
+        anioConfirmado: z.boolean().optional().describe("true SOLO si el usuario pidió de forma explícita un mes de hace más de 18 meses. Nunca lo pongas por tu cuenta."),
+        probe: z.string().min(2).optional().describe('Solo estos probes, separados por coma ("mexico" = MX Ser + MX Red). Se omite para todos.'),
+        group: z.string().min(2).optional().describe('Solo los grupos cuyo nombre contenga este texto, p. ej. "L2L".'),
+        threshold: z.number().min(0).max(100).optional().describe("Objetivo de disponibilidad en % (default 99.5)."),
+        notes: z.string().max(3000).optional().describe("Análisis breve para la hoja \"Análisis\": hechos de las consultas, un párrafo por línea, sin cifras inventadas."),
+      },
+    },
+    async ({ type, month, probe, group, threshold, country, from, to, cpuThreshold, memoryThreshold, diskThreshold, highAvgThreshold, interfaceThreshold, anioConfirmado, notes }) => {
+      const result = await epistech.createReportLink({
+        type,
+        params: { month, probe, group, threshold, country, from, to, cpuThreshold, memoryThreshold, diskThreshold, highAvgThreshold, interfaceThreshold },
+        notes,
+        anioConfirmado,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    }
+  );
+
   registerForVendor(
     "zabbix",
     "get_zabbix_noisiest_hosts",
